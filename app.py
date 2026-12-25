@@ -257,7 +257,7 @@ def _invoke_with_retry(
 
 
 # -----------------------------
-# YouTube Helpers
+# YouTube Helpers & Transcript Fallback
 # -----------------------------
 
 def get_video_id(url: str) -> str | None:
@@ -348,48 +348,51 @@ def get_transcript(url: str) -> tuple[str, str]:
     raise ValueError("No transcript available for this video.")
 
 
-# -----------------------------
-# Summarizer (Gemini + Direct YouTube URL Fallback)
-# -----------------------------
-
-def _summarize_video_directly_with_gemini(
-    video_info: dict,
-    output_language: str,
-    on_progress: Callable[[float, str], None] | None = None,
-) -> str:
-    """Fallback when YouTube blocks cloud IPs or disables transcripts."""
+@st.cache_data(ttl=3600, show_spinner=False)
+def extract_transcript_with_gemini(video_id: str) -> str:
+    """Fallback: ask Gemini once per video to extract the spoken transcript from the YouTube URL."""
     summary_model = get_summary_model()
-    prompt_text = f"""
-You are an expert YouTube video summarizer.
-
-Watch and listen to this YouTube video and summarize it in {output_language}.
-
-Video title: {video_info['title']}
-Channel: {video_info['author']}
-
-Create the final output in {output_language} with:
-
-1. Main Topic
-2. Key Points
-3. Important Insights
-4. Final Takeaway
-
-Rules:
-- Write the complete summary in {output_language}.
-- Remove repetition.
-- Keep it clear and concise.
-- Do not add information that is not present in the video.
-""".strip()
-
-    message = _build_youtube_video_message(video_info["video_id"], prompt_text)
+    prompt_text = (
+        "Transcribe all spoken content from this YouTube video accurately in its original "
+        "spoken language. Preserve important names, numbers, and technical terms. "
+        "If key information only appears as on-screen text, include it briefly in brackets. "
+        "Return plain transcript text only without intro, summary, or extra commentary."
+    )
+    message = _build_youtube_video_message(video_id, prompt_text)
     response = _invoke_with_retry(
         summary_model,
         [message],
-        status_label="direct video summary",
-        on_wait=(lambda msg: on_progress(0.45, msg)) if on_progress else None,
+        status_label="Gemini transcript extraction",
     )
-    return _extract_text_content(response)
+    transcript_text = _extract_text_content(response)
+    if not transcript_text:
+        raise ValueError("Gemini could not extract a transcript from this video.")
+    return transcript_text
 
+
+def get_transcript_with_fallback(
+    url: str,
+    on_fallback: Callable[[str], None] | None = None,
+) -> tuple[str, str]:
+    """Fetch YouTube transcript via API first; fall back to cached Gemini extraction if blocked."""
+    video_id = get_video_id(url)
+    if not video_id:
+        raise ValueError("Invalid YouTube URL.")
+
+    try:
+        return get_transcript(url)
+    except Exception:
+        if on_fallback:
+            on_fallback(
+                "YouTube transcript blocked on this server — extracting transcript once with Gemini..."
+            )
+        transcript_text = extract_transcript_with_gemini(video_id)
+        return transcript_text, "Gemini Video Transcript"
+
+
+# -----------------------------
+# Summarizer (Gemini)
+# -----------------------------
 
 def summarize_youtube(
     url: str,
@@ -402,32 +405,15 @@ def summarize_youtube(
         on_progress(0.1, "Fetching video details and transcript...")
 
     video_info = get_video_info(url)
-
-    try:
-        transcript, language = get_transcript(url)
-    except Exception:
-        # Cloud datacenter IPs are often blocked by YouTube; let Gemini process the URL directly
-        if on_progress:
-            on_progress(
-                0.35,
-                "Transcript unavailable on this server — analyzing video directly with Gemini...",
-            )
-
-        result = _summarize_video_directly_with_gemini(
-            video_info=video_info,
-            output_language=output_language,
-            on_progress=on_progress,
-        )
-
-        if on_progress:
-            on_progress(1.0, "Done!")
-
-        return result, 1, "Direct Video (Gemini)", video_info
+    transcript, language = get_transcript_with_fallback(
+        url,
+        on_fallback=(lambda msg: on_progress(0.25, msg)) if on_progress else None,
+    )
 
     # Gemini's large context window handles most videos in a single API call
     if len(transcript) <= SINGLE_PASS_CHAR_LIMIT:
         if on_progress:
-            on_progress(0.45, "Generating summary with Gemini...")
+            on_progress(0.55, "Generating summary with Gemini...")
 
         result = _invoke_with_retry(
             direct_chain,
@@ -436,7 +422,7 @@ def summarize_youtube(
                 "output_language": output_language,
             },
             status_label="summary",
-            on_wait=(lambda msg: on_progress(0.45, msg)) if on_progress else None,
+            on_wait=(lambda msg: on_progress(0.55, msg)) if on_progress else None,
         )
 
         if on_progress:
@@ -454,7 +440,7 @@ def summarize_youtube(
 
     chunk_summaries = []
     for i, chunk in enumerate(chunks, start=1):
-        step_fraction = 0.15 + 0.65 * ((i - 1) / max(total_chunks, 1))
+        step_fraction = 0.3 + 0.55 * ((i - 1) / max(total_chunks, 1))
         if on_progress:
             on_progress(step_fraction, f"Summarizing chunk {i}/{total_chunks}...")
 
@@ -476,7 +462,7 @@ def summarize_youtube(
     )
 
     if on_progress:
-        on_progress(0.85, "Generating final summary...")
+        on_progress(0.88, "Generating final summary...")
 
     result = _invoke_with_retry(
         final_chain,
@@ -485,7 +471,7 @@ def summarize_youtube(
             "output_language": output_language,
         },
         status_label="final summary",
-        on_wait=(lambda msg: on_progress(0.85, msg)) if on_progress else None,
+        on_wait=(lambda msg: on_progress(0.88, msg)) if on_progress else None,
     )
 
     if on_progress:
@@ -495,7 +481,7 @@ def summarize_youtube(
 
 
 # -----------------------------
-# FAISS Vector Database RAG (with Gemini Direct Video Fallback)
+# FAISS Vector Database RAG (HuggingFace Multilingual Embeddings + Open-Weight GPT-OSS via Groq)
 # -----------------------------
 
 @st.cache_resource(show_spinner=False)
@@ -510,49 +496,22 @@ def get_video_vectorstore(video_id: str, transcript: str) -> FAISS:
     return FAISS.from_texts(chunks, embedding=embeddings)
 
 
-def _answer_video_question_directly_with_gemini(
-    video_info: dict,
-    question: str,
-    output_language: str,
-    history_text: str,
-) -> str:
-    """Fallback Q&A using Gemini direct YouTube URL understanding when transcripts are blocked."""
-    summary_model = get_summary_model()
-    prompt_text = f"""
-You are a helpful assistant answering questions about this YouTube video using only what is in the video.
-
-Video title: {video_info['title']}
-Channel: {video_info['author']}
-Output language: {output_language}
-
-Recent conversation:
-{history_text}
-
-User question:
-{question}
-
-Rules:
-- Answer clearly and concisely in {output_language}.
-- Base your answer strictly on the video content.
-- If the answer is not covered in the video, say so honestly rather than guessing.
-""".strip()
-
-    message = _build_youtube_video_message(video_info["video_id"], prompt_text)
-    response = _invoke_with_retry(
-        summary_model,
-        [message],
-        status_label="direct video Q&A",
-    )
-    return _extract_text_content(response)
-
-
 def answer_video_question(
     url: str,
     question: str,
     output_language: str,
     chat_history: list[dict],
 ) -> tuple[str, dict]:
+    chat_chain = get_chat_chain()
     video_info = get_video_info(url)
+    transcript, _ = get_transcript_with_fallback(url)
+
+    vectorstore = get_video_vectorstore(video_info["video_id"], transcript)
+    relevant_docs = vectorstore.similarity_search(question, k=RAG_TOP_K)
+    context = "\n\n---\n\n".join(
+        f"[Excerpt {i}]\n{doc.page_content}"
+        for i, doc in enumerate(relevant_docs, start=1)
+    )
 
     recent_turns = chat_history[-6:]
     history_text = (
@@ -562,25 +521,6 @@ def answer_video_question(
         )
         if recent_turns
         else "None"
-    )
-
-    try:
-        transcript, _ = get_transcript(url)
-    except Exception:
-        answer = _answer_video_question_directly_with_gemini(
-            video_info=video_info,
-            question=question,
-            output_language=output_language,
-            history_text=history_text,
-        )
-        return answer, video_info
-
-    chat_chain = get_chat_chain()
-    vectorstore = get_video_vectorstore(video_info["video_id"], transcript)
-    relevant_docs = vectorstore.similarity_search(question, k=RAG_TOP_K)
-    context = "\n\n---\n\n".join(
-        f"[Excerpt {i}]\n{doc.page_content}"
-        for i, doc in enumerate(relevant_docs, start=1)
     )
 
     answer = _invoke_with_retry(
@@ -844,7 +784,7 @@ with chat_tab:
 
         if submitted and question.strip():
             try:
-                with st.spinner("Analyzing video and generating answer..."):
+                with st.spinner("Searching FAISS vector index and generating answer..."):
                     answer, _ = answer_video_question(
                         url=url,
                         question=question.strip(),
