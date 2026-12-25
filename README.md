@@ -32,7 +32,7 @@ A Streamlit web application that summarizes YouTube videos in English or Hindi u
 1. Clone the repository:
 
 ```bash
-git clone [https://github.com/vaibh1975gupta/youtube-langchain.git](https://github.com/vaibh1975gupta/youtube-langchain.git)
+git clone https://github.com/vaibh1975gupta/youtube-langchain.git
 cd youtube-langchain
 ```
 
