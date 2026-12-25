@@ -12,10 +12,12 @@ from xml.sax.saxutils import escape
 import streamlit as st
 from dotenv import load_dotenv
 from langchain_community.vectorstores import FAISS
+from langchain_core.messages import HumanMessage
 from langchain_core.output_parsers import StrOutputParser
 from langchain_core.prompts import ChatPromptTemplate
 from langchain_google_genai import ChatGoogleGenerativeAI
 from langchain_groq import ChatGroq
+from langchain_huggingface import HuggingFaceEmbeddings
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 from reportlab.lib.pagesizes import A4
 from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
@@ -23,7 +25,7 @@ from reportlab.pdfbase import pdfmetrics
 from reportlab.pdfbase.ttfonts import TTFont
 from reportlab.platypus import HRFlowable, Image, Paragraph, SimpleDocTemplate, Spacer
 from youtube_transcript_api import YouTubeTranscriptApi
-from langchain_huggingface import HuggingFaceEmbeddings
+
 # Load environment variables from .env
 load_dotenv()
 
@@ -149,15 +151,18 @@ def _get_gemini_api_key() -> str:
 
 
 @st.cache_resource
-def get_summary_chains():
+def get_summary_model() -> ChatGoogleGenerativeAI:
     api_key = _get_gemini_api_key()
-
-    summary_model = ChatGoogleGenerativeAI(
+    return ChatGoogleGenerativeAI(
         model=GEMINI_MODEL_NAME,
         google_api_key=api_key,
         temperature=0.3,
     )
 
+
+@st.cache_resource
+def get_summary_chains():
+    summary_model = get_summary_model()
     direct_chain = DIRECT_SUMMARY_PROMPT | summary_model | StrOutputParser()
     chunk_chain = CHUNK_PROMPT | summary_model | StrOutputParser()
     final_chain = FINAL_PROMPT | summary_model | StrOutputParser()
@@ -183,20 +188,50 @@ def get_chat_chain():
 
 @st.cache_resource
 def get_embeddings():
-    return HuggingFaceEmbeddings(
-        model_name=EMBEDDING_MODEL_NAME
+    return HuggingFaceEmbeddings(model_name=EMBEDDING_MODEL_NAME)
+
+
+def _extract_text_content(response) -> str:
+    """Safely extract plain text from a LangChain AIMessage or string response."""
+    content = getattr(response, "content", response)
+    if isinstance(content, str):
+        return content.strip()
+    if isinstance(content, list):
+        parts = []
+        for block in content:
+            if isinstance(block, str):
+                parts.append(block)
+            elif isinstance(block, dict) and block.get("type") == "text":
+                parts.append(block.get("text", ""))
+        return "\n".join(part for part in parts if part).strip()
+    return str(content).strip()
+
+
+def _build_youtube_video_message(video_id: str, prompt_text: str) -> HumanMessage:
+    """Build a multimodal HumanMessage so Gemini processes the public YouTube URL directly."""
+    canonical_url = f"https://www.youtube.com/watch?v={video_id}"
+    return HumanMessage(
+        content=[
+            {"type": "text", "text": prompt_text},
+            {
+                "type": "video",
+                "url": canonical_url,
+                "mime_type": "video/mp4",
+            },
+        ]
     )
 
+
 def _invoke_with_retry(
-    chain,
-    payload: dict,
+    runnable,
+    payload: dict | list,
     status_label: str,
     on_wait: Callable[[str], None] | None = None,
-) -> str:
+):
     """Invoke a LangChain runnable with automatic backoff on HTTP 429 rate limits."""
     for attempt in range(1, MAX_RETRIES + 1):
         try:
-            return chain.invoke(payload)
+            return runnable.invoke(payload)
         except Exception as exc:
             error_text = str(exc)
             is_rate_limit = (
@@ -314,8 +349,47 @@ def get_transcript(url: str) -> tuple[str, str]:
 
 
 # -----------------------------
-# Summarizer (Gemini)
+# Summarizer (Gemini + Direct YouTube URL Fallback)
 # -----------------------------
+
+def _summarize_video_directly_with_gemini(
+    video_info: dict,
+    output_language: str,
+    on_progress: Callable[[float, str], None] | None = None,
+) -> str:
+    """Fallback when YouTube blocks cloud IPs or disables transcripts."""
+    summary_model = get_summary_model()
+    prompt_text = f"""
+You are an expert YouTube video summarizer.
+
+Watch and listen to this YouTube video and summarize it in {output_language}.
+
+Video title: {video_info['title']}
+Channel: {video_info['author']}
+
+Create the final output in {output_language} with:
+
+1. Main Topic
+2. Key Points
+3. Important Insights
+4. Final Takeaway
+
+Rules:
+- Write the complete summary in {output_language}.
+- Remove repetition.
+- Keep it clear and concise.
+- Do not add information that is not present in the video.
+""".strip()
+
+    message = _build_youtube_video_message(video_info["video_id"], prompt_text)
+    response = _invoke_with_retry(
+        summary_model,
+        [message],
+        status_label="direct video summary",
+        on_wait=(lambda msg: on_progress(0.45, msg)) if on_progress else None,
+    )
+    return _extract_text_content(response)
+
 
 def summarize_youtube(
     url: str,
@@ -328,7 +402,27 @@ def summarize_youtube(
         on_progress(0.1, "Fetching video details and transcript...")
 
     video_info = get_video_info(url)
-    transcript, language = get_transcript(url)
+
+    try:
+        transcript, language = get_transcript(url)
+    except Exception:
+        # Cloud datacenter IPs are often blocked by YouTube; let Gemini process the URL directly
+        if on_progress:
+            on_progress(
+                0.35,
+                "Transcript unavailable on this server — analyzing video directly with Gemini...",
+            )
+
+        result = _summarize_video_directly_with_gemini(
+            video_info=video_info,
+            output_language=output_language,
+            on_progress=on_progress,
+        )
+
+        if on_progress:
+            on_progress(1.0, "Done!")
+
+        return result, 1, "Direct Video (Gemini)", video_info
 
     # Gemini's large context window handles most videos in a single API call
     if len(transcript) <= SINGLE_PASS_CHAR_LIMIT:
@@ -401,7 +495,7 @@ def summarize_youtube(
 
 
 # -----------------------------
-# FAISS Vector Database RAG (HuggingFace Multilingual Embeddings + Open-Weight GPT-OSS via Groq)
+# FAISS Vector Database RAG (with Gemini Direct Video Fallback)
 # -----------------------------
 
 @st.cache_resource(show_spinner=False)
@@ -416,22 +510,49 @@ def get_video_vectorstore(video_id: str, transcript: str) -> FAISS:
     return FAISS.from_texts(chunks, embedding=embeddings)
 
 
+def _answer_video_question_directly_with_gemini(
+    video_info: dict,
+    question: str,
+    output_language: str,
+    history_text: str,
+) -> str:
+    """Fallback Q&A using Gemini direct YouTube URL understanding when transcripts are blocked."""
+    summary_model = get_summary_model()
+    prompt_text = f"""
+You are a helpful assistant answering questions about this YouTube video using only what is in the video.
+
+Video title: {video_info['title']}
+Channel: {video_info['author']}
+Output language: {output_language}
+
+Recent conversation:
+{history_text}
+
+User question:
+{question}
+
+Rules:
+- Answer clearly and concisely in {output_language}.
+- Base your answer strictly on the video content.
+- If the answer is not covered in the video, say so honestly rather than guessing.
+""".strip()
+
+    message = _build_youtube_video_message(video_info["video_id"], prompt_text)
+    response = _invoke_with_retry(
+        summary_model,
+        [message],
+        status_label="direct video Q&A",
+    )
+    return _extract_text_content(response)
+
+
 def answer_video_question(
     url: str,
     question: str,
     output_language: str,
     chat_history: list[dict],
 ) -> tuple[str, dict]:
-    chat_chain = get_chat_chain()
     video_info = get_video_info(url)
-    transcript, _ = get_transcript(url)
-
-    vectorstore = get_video_vectorstore(video_info["video_id"], transcript)
-    relevant_docs = vectorstore.similarity_search(question, k=RAG_TOP_K)
-    context = "\n\n---\n\n".join(
-        f"[Excerpt {i}]\n{doc.page_content}"
-        for i, doc in enumerate(relevant_docs, start=1)
-    )
 
     recent_turns = chat_history[-6:]
     history_text = (
@@ -441,6 +562,25 @@ def answer_video_question(
         )
         if recent_turns
         else "None"
+    )
+
+    try:
+        transcript, _ = get_transcript(url)
+    except Exception:
+        answer = _answer_video_question_directly_with_gemini(
+            video_info=video_info,
+            question=question,
+            output_language=output_language,
+            history_text=history_text,
+        )
+        return answer, video_info
+
+    chat_chain = get_chat_chain()
+    vectorstore = get_video_vectorstore(video_info["video_id"], transcript)
+    relevant_docs = vectorstore.similarity_search(question, k=RAG_TOP_K)
+    context = "\n\n---\n\n".join(
+        f"[Excerpt {i}]\n{doc.page_content}"
+        for i, doc in enumerate(relevant_docs, start=1)
     )
 
     answer = _invoke_with_retry(
@@ -647,12 +787,12 @@ with summary_tab:
 
         st.success(
             f"Summary generated successfully! "
-            f"Transcript language: {summary_data['language']} | "
+            f"Source: {summary_data['language']} | "
             f"Processed {summary_data['total_chunks']} chunk(s)."
         )
 
         st.markdown("## 📺 YouTube Video")
-        st.image(video_info["thumbnail"], use_container_width=True)
+        st.image(video_info["thumbnail"], width="stretch")
         st.subheader(video_info["title"])
         st.caption(f"Channel: {video_info['author']}")
 
@@ -666,7 +806,7 @@ with summary_tab:
                 data=result,
                 file_name="youtube_summary.txt",
                 mime="text/plain",
-                use_container_width=True,
+                width="stretch",
             )
         with col2:
             st.download_button(
@@ -674,7 +814,7 @@ with summary_tab:
                 data=summary_data["pdf_bytes"],
                 file_name="youtube_summary.pdf",
                 mime="application/pdf",
-                use_container_width=True,
+                width="stretch",
             )
 
 with chat_tab:
@@ -694,9 +834,9 @@ with chat_tab:
             )
             col_ask, col_clear = st.columns([3, 1])
             with col_ask:
-                submitted = st.form_submit_button("Ask", type="primary", use_container_width=True)
+                submitted = st.form_submit_button("Ask", type="primary", width="stretch")
             with col_clear:
-                cleared = st.form_submit_button("Clear Chat", use_container_width=True)
+                cleared = st.form_submit_button("Clear Chat", width="stretch")
 
         if cleared:
             st.session_state["chat_history"] = []
@@ -704,7 +844,7 @@ with chat_tab:
 
         if submitted and question.strip():
             try:
-                with st.spinner("Searching FAISS vector index and generating answer..."):
+                with st.spinner("Analyzing video and generating answer..."):
                     answer, _ = answer_video_question(
                         url=url,
                         question=question.strip(),
