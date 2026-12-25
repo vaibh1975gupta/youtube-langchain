@@ -1,16 +1,20 @@
 import json
 import os
 import re
+import time
 from io import BytesIO
 from pathlib import Path
+from typing import Callable
 from urllib.parse import parse_qs, urlparse
 from urllib.request import Request, urlopen
 from xml.sax.saxutils import escape
 
 import streamlit as st
 from dotenv import load_dotenv
+from langchain_community.vectorstores import FAISS
 from langchain_core.output_parsers import StrOutputParser
 from langchain_core.prompts import ChatPromptTemplate
+from langchain_google_genai import ChatGoogleGenerativeAI
 from langchain_groq import ChatGroq
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 from reportlab.lib.pagesizes import A4
@@ -19,22 +23,55 @@ from reportlab.pdfbase import pdfmetrics
 from reportlab.pdfbase.ttfonts import TTFont
 from reportlab.platypus import HRFlowable, Image, Paragraph, SimpleDocTemplate, Spacer
 from youtube_transcript_api import YouTubeTranscriptApi
-
-# Load environment variables
+from langchain_huggingface import HuggingFaceEmbeddings
+# Load environment variables from .env
 load_dotenv()
 
-MODEL_NAME = "openai/gpt-oss-120b"
+GEMINI_MODEL_NAME = "gemini-2.5-flash"
+EMBEDDING_MODEL_NAME = "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
+RAG_OPEN_SOURCE_MODEL = "openai/gpt-oss-20b"  # Open-weight model via Groq API
+SINGLE_PASS_CHAR_LIMIT = 120000
+CHUNK_SIZE = 40000
+CHUNK_OVERLAP = 500
+RAG_CHUNK_SIZE = 1500
+RAG_CHUNK_OVERLAP = 200
+RAG_TOP_K = 4
+MAX_RETRIES = 4
 
 
 # -----------------------------
 # Prompts & LangChain Chains
 # -----------------------------
 
+DIRECT_SUMMARY_PROMPT = ChatPromptTemplate.from_template(
+    """
+    You are an expert YouTube video summarizer.
+
+    Summarize the following YouTube transcript in {output_language}.
+
+    Transcript:
+    {transcript}
+
+    Create the final output in {output_language} with:
+
+    1. Main Topic
+    2. Key Points
+    3. Important Insights
+    4. Final Takeaway
+
+    Rules:
+    - Write the complete summary in {output_language}.
+    - Remove repetition.
+    - Keep it clear and concise.
+    - Do not add information that is not present in the transcript.
+    """
+)
+
 CHUNK_PROMPT = ChatPromptTemplate.from_template(
     """
     You are an expert YouTube video summarizer.
 
-    Summarize the following section of a YouTube transcript.
+    Summarize the following section of a YouTube transcript concisely.
 
     Transcript section:
     {transcript}
@@ -44,7 +81,9 @@ CHUNK_PROMPT = ChatPromptTemplate.from_template(
     - Key facts
     - Important insights
 
-    Do not add information that is not present in the transcript.
+    Rules:
+    - Be concise (bullet points only).
+    - Do not add information that is not present in the transcript.
     """
 )
 
@@ -75,24 +114,111 @@ FINAL_PROMPT = ChatPromptTemplate.from_template(
     """
 )
 
+CHAT_PROMPT = ChatPromptTemplate.from_template(
+    """
+    You are a helpful assistant answering questions about a YouTube video using only the provided transcript excerpts.
 
-@st.cache_resource
-def get_chains():
-    api_key = os.getenv("GROQ_API_KEY")
+    Video title: {title}
+    Channel: {author}
+    Output language: {output_language}
+
+    Relevant transcript excerpts:
+    {context}
+
+    Recent conversation:
+    {history}
+
+    User question:
+    {question}
+
+    Rules:
+    - Answer clearly and concisely in {output_language}.
+    - Base your answer strictly on the transcript excerpts above.
+    - If the answer is not present in the excerpts, say so honestly rather than guessing.
+    """
+)
+
+
+def _get_gemini_api_key() -> str:
+    api_key = os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY")
     if not api_key:
         raise ValueError(
-            "GROQ_API_KEY is missing. Add it to your .env file or environment variables."
+            "GEMINI_API_KEY is missing. Add GEMINI_API_KEY to your .env file or Streamlit Secrets."
         )
+    return api_key
 
-    model = ChatGroq(
-        model=MODEL_NAME,
-        api_key=api_key,
+
+@st.cache_resource
+def get_summary_chains():
+    api_key = _get_gemini_api_key()
+
+    summary_model = ChatGoogleGenerativeAI(
+        model=GEMINI_MODEL_NAME,
+        google_api_key=api_key,
         temperature=0.3,
     )
 
-    chunk_chain = CHUNK_PROMPT | model | StrOutputParser()
-    final_chain = FINAL_PROMPT | model | StrOutputParser()
-    return chunk_chain, final_chain
+    direct_chain = DIRECT_SUMMARY_PROMPT | summary_model | StrOutputParser()
+    chunk_chain = CHUNK_PROMPT | summary_model | StrOutputParser()
+    final_chain = FINAL_PROMPT | summary_model | StrOutputParser()
+    return direct_chain, chunk_chain, final_chain
+
+
+@st.cache_resource
+def get_chat_chain():
+    api_key = os.getenv("GROQ_API_KEY")
+    if not api_key:
+        raise ValueError(
+            "GROQ_API_KEY is missing. Add GROQ_API_KEY to your .env file or Streamlit Secrets for RAG Chat."
+        )
+
+    chat_model = ChatGroq(
+        model=RAG_OPEN_SOURCE_MODEL,
+        api_key=api_key,
+        temperature=0.2,
+        max_tokens=600,
+    )
+    return CHAT_PROMPT | chat_model | StrOutputParser()
+
+
+@st.cache_resource
+def get_embeddings():
+    return HuggingFaceEmbeddings(
+        model_name=EMBEDDING_MODEL_NAME
+    )
+
+def _invoke_with_retry(
+    chain,
+    payload: dict,
+    status_label: str,
+    on_wait: Callable[[str], None] | None = None,
+) -> str:
+    """Invoke a LangChain runnable with automatic backoff on HTTP 429 rate limits."""
+    for attempt in range(1, MAX_RETRIES + 1):
+        try:
+            return chain.invoke(payload)
+        except Exception as exc:
+            error_text = str(exc)
+            is_rate_limit = (
+                "429" in error_text
+                or "resource_exhausted" in error_text.lower()
+                or "rate_limit" in error_text.lower()
+            )
+            if not is_rate_limit or attempt == MAX_RETRIES:
+                raise
+
+            match = re.search(r"(?:try|retry) again in ([\d.]+)s", error_text, re.IGNORECASE)
+            wait_seconds = (float(match.group(1)) + 1.0) if match else float(8 * attempt)
+            wait_seconds = min(wait_seconds, 60.0)
+
+            if on_wait:
+                on_wait(
+                    f"Rate limit reached during {status_label} — waiting "
+                    f"{wait_seconds:.1f}s (retry {attempt}/{MAX_RETRIES})..."
+                )
+            time.sleep(wait_seconds)
+
+    raise RuntimeError(f"Failed during {status_label} after {MAX_RETRIES} retries.")
 
 
 # -----------------------------
@@ -188,41 +314,148 @@ def get_transcript(url: str) -> tuple[str, str]:
 
 
 # -----------------------------
-# Summarizer
+# Summarizer (Gemini)
 # -----------------------------
 
-def summarize_youtube(url: str, output_language: str) -> tuple[str, int, str, dict]:
-    chunk_chain, final_chain = get_chains()
+def summarize_youtube(
+    url: str,
+    output_language: str,
+    on_progress: Callable[[float, str], None] | None = None,
+) -> tuple[str, int, str, dict]:
+    direct_chain, chunk_chain, final_chain = get_summary_chains()
+
+    if on_progress:
+        on_progress(0.1, "Fetching video details and transcript...")
+
     video_info = get_video_info(url)
     transcript, language = get_transcript(url)
 
+    # Gemini's large context window handles most videos in a single API call
+    if len(transcript) <= SINGLE_PASS_CHAR_LIMIT:
+        if on_progress:
+            on_progress(0.45, "Generating summary with Gemini...")
+
+        result = _invoke_with_retry(
+            direct_chain,
+            {
+                "transcript": transcript,
+                "output_language": output_language,
+            },
+            status_label="summary",
+            on_wait=(lambda msg: on_progress(0.45, msg)) if on_progress else None,
+        )
+
+        if on_progress:
+            on_progress(1.0, "Done!")
+
+        return result, 1, language, video_info
+
+    # Fall back to map-reduce chunking only for very long transcripts
     splitter = RecursiveCharacterTextSplitter(
-        chunk_size=4000,
-        chunk_overlap=200,
+        chunk_size=CHUNK_SIZE,
+        chunk_overlap=CHUNK_OVERLAP,
     )
     chunks = splitter.split_text(transcript)
+    total_chunks = len(chunks)
 
-    if len(chunks) == 1:
-        chunk_summaries = [chunk_chain.invoke({"transcript": chunks[0]})]
-    else:
-        chunk_summaries = chunk_chain.batch(
-            [{"transcript": chunk} for chunk in chunks],
-            config={"max_concurrency": 4},
+    chunk_summaries = []
+    for i, chunk in enumerate(chunks, start=1):
+        step_fraction = 0.15 + 0.65 * ((i - 1) / max(total_chunks, 1))
+        if on_progress:
+            on_progress(step_fraction, f"Summarizing chunk {i}/{total_chunks}...")
+
+        summary = _invoke_with_retry(
+            chunk_chain,
+            {"transcript": chunk},
+            status_label=f"chunk {i}/{total_chunks}",
+            on_wait=(
+                (lambda msg, frac=step_fraction: on_progress(frac, msg))
+                if on_progress
+                else None
+            ),
         )
+        chunk_summaries.append(summary)
 
     summaries = "\n\n".join(
         f"Section {i}:\n{summary}"
         for i, summary in enumerate(chunk_summaries, start=1)
     )
 
-    result = final_chain.invoke(
+    if on_progress:
+        on_progress(0.85, "Generating final summary...")
+
+    result = _invoke_with_retry(
+        final_chain,
         {
             "summaries": summaries,
             "output_language": output_language,
-        }
+        },
+        status_label="final summary",
+        on_wait=(lambda msg: on_progress(0.85, msg)) if on_progress else None,
     )
 
-    return result, len(chunks), language, video_info
+    if on_progress:
+        on_progress(1.0, "Done!")
+
+    return result, total_chunks, language, video_info
+
+
+# -----------------------------
+# FAISS Vector Database RAG (HuggingFace Multilingual Embeddings + Open-Weight GPT-OSS via Groq)
+# -----------------------------
+
+@st.cache_resource(show_spinner=False)
+def get_video_vectorstore(video_id: str, transcript: str) -> FAISS:
+    """Chunk, embed with HuggingFace Multilingual Embeddings, and index a video transcript in FAISS."""
+    splitter = RecursiveCharacterTextSplitter(
+        chunk_size=RAG_CHUNK_SIZE,
+        chunk_overlap=RAG_CHUNK_OVERLAP,
+    )
+    chunks = splitter.split_text(transcript)
+    embeddings = get_embeddings()
+    return FAISS.from_texts(chunks, embedding=embeddings)
+
+
+def answer_video_question(
+    url: str,
+    question: str,
+    output_language: str,
+    chat_history: list[dict],
+) -> tuple[str, dict]:
+    chat_chain = get_chat_chain()
+    video_info = get_video_info(url)
+    transcript, _ = get_transcript(url)
+
+    vectorstore = get_video_vectorstore(video_info["video_id"], transcript)
+    relevant_docs = vectorstore.similarity_search(question, k=RAG_TOP_K)
+    context = "\n\n---\n\n".join(
+        f"[Excerpt {i}]\n{doc.page_content}"
+        for i, doc in enumerate(relevant_docs, start=1)
+    )
+
+    recent_turns = chat_history[-6:]
+    history_text = (
+        "\n".join(
+            f"{'User' if msg['role'] == 'user' else 'Assistant'}: {msg['content']}"
+            for msg in recent_turns
+        )
+        if recent_turns
+        else "None"
+    )
+
+    answer = _invoke_with_retry(
+        chat_chain,
+        {
+            "title": video_info["title"],
+            "author": video_info["author"],
+            "output_language": output_language,
+            "context": context,
+            "history": history_text,
+            "question": question,
+        },
+        status_label="video Q&A",
+    )
+    return answer, video_info
 
 
 # -----------------------------
@@ -352,74 +585,134 @@ st.set_page_config(
 )
 
 st.title("🎬 YouTube AI Summarizer")
-st.write("Summarize YouTube videos using LangChain + Groq.")
+st.write(
+    "Summarize videos with Gemini and chat with transcripts using FAISS Vector RAG + GPT-OSS (Groq)."
+)
 
 url = st.text_input(
     "YouTube Video URL",
     placeholder="https://www.youtube.com/watch?v=...",
 )
 output_language = st.selectbox(
-    "Summary Language",
+    "Output Language",
     ["English", "Hindi"],
 )
 
-if st.button("🚀 Generate Summary", type="primary"):
-    if not url.strip():
-        st.warning("Please enter a YouTube URL.")
-    else:
-        try:
-            with st.spinner("Loading transcript and generating summary..."):
+# Reset chat history when switching to a different video
+current_video_id = get_video_id(url) if url.strip() else None
+if current_video_id and st.session_state.get("chat_video_id") != current_video_id:
+    st.session_state["chat_video_id"] = current_video_id
+    st.session_state["chat_history"] = []
+
+summary_tab, chat_tab = st.tabs(["📋 Summary (Gemini)", "💬 Chat with Video (FAISS RAG)"])
+
+with summary_tab:
+    if st.button("🚀 Generate Summary", type="primary"):
+        if not url.strip():
+            st.warning("Please enter a YouTube URL.")
+        else:
+            progress_bar = st.progress(0.0)
+            status_text = st.empty()
+
+            def update_progress(fraction: float, message: str) -> None:
+                progress_bar.progress(min(max(fraction, 0.0), 1.0))
+                status_text.caption(message)
+
+            try:
                 result, total_chunks, language, video_info = summarize_youtube(
                     url,
                     output_language,
+                    on_progress=update_progress,
                 )
                 pdf_bytes = create_pdf(result, video_info)
 
-            st.session_state["summary_data"] = {
-                "result": result,
-                "total_chunks": total_chunks,
-                "language": language,
-                "video_info": video_info,
-                "pdf_bytes": pdf_bytes,
-            }
-        except Exception as exc:
-            st.session_state.pop("summary_data", None)
-            st.error(f"Something went wrong:\n\n{exc}")
+                st.session_state["summary_data"] = {
+                    "result": result,
+                    "total_chunks": total_chunks,
+                    "language": language,
+                    "video_info": video_info,
+                    "pdf_bytes": pdf_bytes,
+                }
+            except Exception as exc:
+                st.session_state.pop("summary_data", None)
+                st.error(f"Something went wrong:\n\n{exc}")
+            finally:
+                progress_bar.empty()
+                status_text.empty()
 
-# Render persisted summary so download buttons don't wipe the screen
-summary_data = st.session_state.get("summary_data")
-if summary_data:
-    video_info = summary_data["video_info"]
-    result = summary_data["result"]
+    summary_data = st.session_state.get("summary_data")
+    if summary_data:
+        video_info = summary_data["video_info"]
+        result = summary_data["result"]
 
-    st.success(
-        f"Summary generated successfully! "
-        f"Transcript language: {summary_data['language']} | "
-        f"Processed {summary_data['total_chunks']} chunks."
-    )
-
-    st.markdown("## 📺 YouTube Video")
-    st.image(video_info["thumbnail"], use_container_width=True)
-    st.subheader(video_info["title"])
-    st.caption(f"Channel: {video_info['author']}")
-
-    st.markdown("## 📋 YouTube Summary")
-    st.markdown(result)
-
-    col1, col2 = st.columns(2)
-    with col1:
-        st.download_button(
-            label="📄 Download TXT",
-            data=result,
-            file_name="youtube_summary.txt",
-            mime="text/plain",
-            use_container_width=True,
+        st.success(
+            f"Summary generated successfully! "
+            f"Transcript language: {summary_data['language']} | "
+            f"Processed {summary_data['total_chunks']} chunk(s)."
         )
-    with col2:
-        st.download_button(
-            label="📕 Download PDF",
-            data=summary_data["pdf_bytes"],
-            file_name="youtube_summary.pdf",
-            mime="application/pdf",
-            use_container_width=True,
-        )
+
+        st.markdown("## 📺 YouTube Video")
+        st.image(video_info["thumbnail"], use_container_width=True)
+        st.subheader(video_info["title"])
+        st.caption(f"Channel: {video_info['author']}")
+
+        st.markdown("## 📋 YouTube Summary")
+        st.markdown(result)
+
+        col1, col2 = st.columns(2)
+        with col1:
+            st.download_button(
+                label="📄 Download TXT",
+                data=result,
+                file_name="youtube_summary.txt",
+                mime="text/plain",
+                use_container_width=True,
+            )
+        with col2:
+            st.download_button(
+                label="📕 Download PDF",
+                data=summary_data["pdf_bytes"],
+                file_name="youtube_summary.pdf",
+                mime="application/pdf",
+                use_container_width=True,
+            )
+
+with chat_tab:
+    if not url.strip():
+        st.info("Paste a YouTube URL above to start asking questions about the video.")
+    else:
+        chat_history = st.session_state.setdefault("chat_history", [])
+
+        for message in chat_history:
+            with st.chat_message(message["role"]):
+                st.markdown(message["content"])
+
+        with st.form("video_chat_form", clear_on_submit=True):
+            question = st.text_input(
+                "Ask a question about this video",
+                placeholder="e.g., What are the main tools mentioned in this video?",
+            )
+            col_ask, col_clear = st.columns([3, 1])
+            with col_ask:
+                submitted = st.form_submit_button("Ask", type="primary", use_container_width=True)
+            with col_clear:
+                cleared = st.form_submit_button("Clear Chat", use_container_width=True)
+
+        if cleared:
+            st.session_state["chat_history"] = []
+            st.rerun()
+
+        if submitted and question.strip():
+            try:
+                with st.spinner("Searching FAISS vector index and generating answer..."):
+                    answer, _ = answer_video_question(
+                        url=url,
+                        question=question.strip(),
+                        output_language=output_language,
+                        chat_history=chat_history,
+                    )
+                chat_history.append({"role": "user", "content": question.strip()})
+                chat_history.append({"role": "assistant", "content": answer})
+                st.rerun()
+            except Exception as exc:
+                st.error(f"Could not answer question:\n\n{exc}")

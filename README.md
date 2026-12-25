@@ -1,28 +1,30 @@
-# YouTube AI Summarizer
+# YouTube AI Summarizer & Video Q&A (RAG)
 
-A Streamlit web application that fetches YouTube video transcripts and generates structured summaries in English or Hindi using LangChain and Groq (`openai/gpt-oss-120b`), with one-click TXT and PDF downloads.
+A Streamlit web application that summarizes YouTube videos in English or Hindi using **Gemini (`gemini-2.5-flash`)** and lets you chat with video transcripts using a **FAISS** vector database, **HuggingFace multilingual embeddings**, and **Groq (`openai/gpt-oss-20b`)**.
 
 ## Features
 
 - **Flexible YouTube URL support:** Works with standard watch links, `youtu.be` short links, mobile links (`m.youtube.com`), Shorts, embeds, and live URLs.
 - **Automatic transcript selection:** Prefers Hindi (`hi`), falls back to English (`en`), and otherwise uses the first available transcript.
-- **Map-reduce summarization:** Splits long transcripts into overlapping 4,000-character chunks, summarizes them in parallel with LangChain LCEL, and synthesizes a structured summary (Main Topic, Key Points, Important Insights, Final Takeaway).
-- **Bilingual output:** Generate the final summary in English or Hindi.
-- **Export & caching:** Download summaries as `.txt` or `.pdf` without losing on-screen results, with cached metadata and transcript lookups.
+- **Long-context summarization (Gemini):** Summarizes most videos in a single pass with `gemini-2.5-flash`, with automatic map-reduce chunking for ultra-long transcripts and automatic HTTP 429 retry handling.
+- **Chat with Video (FAISS RAG):** Chunks transcripts, embeds them locally with `sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2`, indexes them in FAISS, and answers follow-up questions using `openai/gpt-oss-20b` on Groq.
+- **Bilingual output & exports:** Generate summaries and answers in English or Hindi, and download summaries as `.txt` or `.pdf` without clearing on-screen results.
 
 ## Tech Stack
 
 - **UI:** Streamlit
-- **LLM Orchestration:** LangChain (`langchain-groq`, `langchain-core`, `langchain-text-splitters`)
-- **Model:** `openai/gpt-oss-120b` via Groq API
-- **Transcripts:** `youtube-transcript-api`
-- **PDF Export:** ReportLab
+- **Summarization LLM:** `gemini-2.5-flash` (`langchain-google-genai`)
+- **RAG Embeddings:** `sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2` (`langchain-huggingface`)
+- **Vector Database:** FAISS (`faiss-cpu`, `langchain-community`)
+- **RAG Chat LLM:** `openai/gpt-oss-20b` via Groq (`langchain-groq`)
+- **Transcripts & PDF:** `youtube-transcript-api`, ReportLab
 
 ## Getting Started
 
 ### Prerequisites
 
 - Python 3.11 or higher
+- A [Google Gemini API key](https://aistudio.google.com/apikey)
 - A [Groq API key](https://console.groq.com/)
 
 ### Installation
@@ -56,7 +58,12 @@ pip install -r requirements.txt
 cp .env.example .env
 ```
 
-Open `.env` and set your `GROQ_API_KEY`.
+Open `.env` and add both keys:
+
+```env
+GEMINI_API_KEY=your_gemini_api_key_here
+GROQ_API_KEY=your_groq_api_key_here
+```
 
 ### Run Locally
 
@@ -71,6 +78,7 @@ streamlit run app.py
 3. Under **App Settings → Secrets**, add:
 
 ```toml
+GEMINI_API_KEY = "your_gemini_api_key_here"
 GROQ_API_KEY = "your_groq_api_key_here"
 ```
 
@@ -78,9 +86,9 @@ GROQ_API_KEY = "your_groq_api_key_here"
 
 ```text
 youtube-langchain/
-├── app.py               # Streamlit application, LangChain pipeline, and PDF export
+├── app.py               # Streamlit app, Gemini summarizer, FAISS RAG chat, and PDF export
 ├── pyproject.toml       # Project metadata and core dependencies
-├── requirements.txt     # Pinned dependencies for deployment
+├── requirements.txt     # Dependencies for deployment
 ├── .env.example         # Environment variable template
 └── README.md
 ```
